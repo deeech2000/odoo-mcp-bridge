@@ -55,9 +55,24 @@ class OdooClient:
             self.db, self.uid, self.api_key, model, method, args, kwargs or {}
         )
 
+    def call_allow_none(self, model: str, method: str, args: list, kwargs: Optional[dict] = None) -> Any:
+        """
+        Call an Odoo method that returns None on success. Odoo's XML-RPC layer
+        cannot serialize None and raises 'cannot marshal None' AFTER the method
+        has already run and committed — so that specific fault means success.
+        Returns True in that case; any other error is re-raised.
+        """
+        try:
+            res = self.execute_kw(model, method, args, kwargs)
+            return True if res is None else res
+        except xmlrpc.client.Fault as e:
+            if "cannot marshal None" in str(e):
+                return True
+            raise
+
     def reconcile(self, line_ids: list) -> Any:
         """Reconcile a set of account.move.line ids against each other (full or partial)."""
-        return self.execute_kw("account.move.line", "reconcile", [line_ids])
+        return self.call_allow_none("account.move.line", "reconcile", [line_ids])
 
     def unlink_partial_reconciles(self, partial_ids: list) -> bool:
         """

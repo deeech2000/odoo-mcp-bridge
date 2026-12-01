@@ -197,7 +197,17 @@ def reconcile_move_lines(line_ids: list) -> dict:
               get_vendor_statement's "lines") to reconcile together.
     """
     result = odoo.reconcile(line_ids)
-    return {"line_ids": line_ids, "result": result, "note": "Reconciliation attempted on posted lines."}
+    verify = odoo.search_read(
+        "account.move.line", [("id", "in", line_ids)],
+        ["id", "reconciled", "amount_residual"], limit=len(line_ids) or 1,
+    )
+    return {
+        "success": True,
+        "line_ids": line_ids,
+        "result": result,
+        "lines_after": verify,
+        "fully_reconciled": all(l["reconciled"] for l in verify) if verify else False,
+    }
 
 
 @mcp.tool()
@@ -788,36 +798,12 @@ def validate_bank_statement_lines(
             "label": label, "payment": pay["name"], "payment_id": pay["id"],
         })
         if not dry_run:
-            try:
-                pay_move_lines = odoo.search_read(
-                    "account.move.line",
-                    [("move_id", "=", pay["move_id"][0]),
-                     ("account_id.account_type", "in",
-                      ["asset_current", "liability_current",
-                       "asset_receivable", "liability_payable"])],
-                    ["id", "reconciled", "amount_residual"], limit=10,
-                )
-                pay_open = [l["id"] for l in pay_move_lines
-                            if not l["reconciled"] and abs(l["amount_residual"]) > 0.0001]
-                stmt_move_lines = odoo.search_read(
-                    "account.move.line",
-                    [("move_id", "=", sl["move_id"][0]),
-                     ("account_id.account_type", "in",
-                      ["asset_current", "liability_current",
-                       "asset_receivable", "liability_payable"])],
-                    ["id", "reconciled", "amount_residual"], limit=10,
-                )
-                stmt_open = [l["id"] for l in stmt_move_lines
-                             if not l["reconciled"] and abs(l["amount_residual"]) > 0.0001]
-                line_ids = pay_open + stmt_open
-                if line_ids:
-                    odoo.reconcile(line_ids)
-                    results["matched"][-1]["status"] = "reconciled"
-                else:
-                    results["matched"][-1]["status"] = "no_open_lines"
-            except Exception as e:
-                results["matched"][-1]["status"] = f"error: {e}"
-                results["error"].append({"line_id": sl["id"], "error": str(e)})
+            res = link_statement_line_to_payment(sl["id"], pay["name"])
+            if res.get("success"):
+                results["matched"][-1]["status"] = "reconciled"
+            else:
+                results["matched"][-1]["status"] = f"error: {res.get('error')}"
+                results["error"].append({"line_id": sl["id"], "error": res.get("error")})
 
     summary = {
         "journal_id": journal_id,
@@ -898,69 +884,221 @@ def link_statement_line_to_payment(
 
     Returns is_reconciled_now=True when the link succeeded.
     """
-    pay_moves = odoo.search_read(
+    pays = odoo.search_read(
         "account.payment",
         [("name", "=", payment_name)],
-        ["id", "name", "move_id", "state", "amount", "partner_id", "payment_type"],
+        ["id", "name", "move_id", "state", "amount"],
         limit=1,
     )
-    if not pay_moves:
-        return {"error": f"Payment '{payment_name}' not found in Odoo."}
-    pay = pay_moves[0]
-    move_id = pay["move_id"][0]
-    pay_lines = odoo.search_read(
-        "account.move.line",
-        [("move_id", "=", move_id),
-         ("account_id.account_type", "in",
-          ["asset_receivable", "liability_payable", "asset_current", "liability_current"])],
-        ["id", "account_id", "debit", "credit", "amount_residual", "reconciled"],
-        limit=10,
-    )
-    pay_lines_open = [l for l in pay_lines if not l["reconciled"] and abs(l["amount_residual"]) > 0.0001]
+    if not pays:
+        return {"success": False, "error": f"Payment '{payment_name}' not found in Odoo."}
+    pay = pays[0]
+    if not pay.get("move_id"):
+        return {"success": False, "error": f"Payment '{payment_name}' has no journal entry (state {pay['state']})."}
 
-    stmt_lines = odoo.search_read(
+    stmts = odoo.search_read(
         "account.bank.statement.line",
         [("id", "=", statement_line_id)],
-        ["id", "move_id", "amount", "payment_ref", "is_reconciled"],
+        ["id", "move_id", "amount", "payment_ref", "is_reconciled", "journal_id"],
         limit=1,
     )
-    if not stmt_lines:
-        return {"error": f"Statement line {statement_line_id} not found."}
-    stmt = stmt_lines[0]
+    if not stmts:
+        return {"success": False, "error": f"Statement line {statement_line_id} not found."}
+    stmt = stmts[0]
     if stmt["is_reconciled"]:
-        return {"error": f"Statement line {statement_line_id} is already reconciled.", "line": stmt}
+        return {"success": False, "error": f"Statement line {statement_line_id} is already reconciled."}
 
-    stmt_move_id = stmt["move_id"][0]
-    stmt_move_lines = odoo.search_read(
+    # The statement line's open side = its line on the journal's suspense (uncleared) account.
+    journal = odoo.search_read("account.journal", [("id", "=", stmt["journal_id"][0])],
+                               ["suspense_account_id"], limit=1)[0]
+    susp_acc = journal["suspense_account_id"][0] if journal.get("suspense_account_id") else None
+    stmt_open = odoo.search_read(
         "account.move.line",
-        [("move_id", "=", stmt_move_id),
-         ("account_id.account_type", "in",
-          ["asset_current", "liability_current", "asset_receivable", "liability_payable"])],
-        ["id", "account_id", "debit", "credit", "amount_residual", "reconciled"],
-        limit=10,
+        [("move_id", "=", stmt["move_id"][0]), ("account_id", "=", susp_acc),
+         ("reconciled", "=", False)],
+        ["id", "account_id", "balance", "amount_residual"], limit=5,
     )
-    stmt_open = [l for l in stmt_move_lines if not l["reconciled"] and abs(l["amount_residual"]) > 0.0001]
+    if not stmt_open:
+        return {"success": False, "error": "Statement line has no open line on the uncleared/suspense account."}
+    target_acc = stmt_open[0]["account_id"][0]
 
-    line_ids = [l["id"] for l in pay_lines_open] + [l["id"] for l in stmt_open]
-    if not line_ids:
-        return {"error": "No open lines found to reconcile.",
-                "payment_lines": pay_lines, "stmt_lines": stmt_move_lines}
-
-    result = odoo.reconcile(line_ids)
-    verify = odoo.search_read(
-        "account.bank.statement.line",
-        [("id", "=", statement_line_id)],
-        ["id", "is_reconciled", "amount_residual"],
-        limit=1,
+    # Payment side = ONLY its line on that same uncleared account (never AP/AR).
+    pay_all = odoo.search_read(
+        "account.move.line", [("move_id", "=", pay["move_id"][0])],
+        ["id", "account_id", "balance", "amount_residual", "reconciled"], limit=20,
     )
+    pay_open = [l for l in pay_all if l["account_id"][0] == target_acc
+                and not l["reconciled"] and abs(l["amount_residual"]) > 0.0001]
+    if not pay_open:
+        return {
+            "success": False,
+            "error": (f"Payment {payment_name} has no open line on "
+                      f"{stmt_open[0]['account_id'][1]}. The payment was probably made from a "
+                      "different bank journal, or is already matched."),
+            "payment_lines": [{"id": l["id"], "account": l["account_id"][1],
+                               "balance": l["balance"], "reconciled": l["reconciled"]} for l in pay_all],
+        }
+
+    line_ids = [l["id"] for l in pay_open] + [l["id"] for l in stmt_open]
+    try:
+        odoo.reconcile(line_ids)
+    except Exception as e:
+        return {"success": False, "error": str(e), "line_ids": line_ids}
+    verify = odoo.search_read("account.bank.statement.line", [("id", "=", statement_line_id)],
+                              ["is_reconciled"], limit=1)
+    ok = bool(verify and verify[0]["is_reconciled"])
     return {
+        "success": ok,
         "statement_line_id": statement_line_id,
         "payment": payment_name,
+        "account": stmt_open[0]["account_id"][1],
         "reconciled_line_ids": line_ids,
-        "result": result,
-        "is_reconciled_now": verify[0]["is_reconciled"] if verify else None,
-        "note": "Statement line linked to payment. Check Odoo bank reconciliation view.",
+        "is_reconciled_now": ok,
     }
+
+
+FINANCE_TRANSFER_ACCOUNT_ID = 190  # 11010120 Finance Transfer
+
+
+@mcp.tool()
+def apply_internal_transfer(statement_line_ids: list, dry_run: bool = True) -> dict:
+    """
+    Same as pressing "Internal Transfers" then "Validate" in Odoo's bank
+    reconciliation screen, for one or more bank statement lines: the
+    statement line's counterpart on the journal's uncleared/suspense account
+    is moved to 11010120 Finance Transfer (account 190), keeping amount,
+    date and the bank-side line unchanged, so the line becomes reconciled.
+
+    Safety:
+      - Only lines whose label (payment_ref) starts with "Internal Transfer".
+      - Already-reconciled lines are refused.
+      - dry_run=True (default) only previews; dry_run=False applies.
+
+    Technically: resets the statement line's entry to draft, changes ONLY
+    the suspense line's account to 190 (label "Internal Transfers"), and
+    re-posts it — exactly the end state Odoo's button produces. If the edit
+    fails, the entry is re-posted unchanged.
+    """
+    results = []
+    for sid in statement_line_ids:
+        r = {"statement_line_id": sid}
+        try:
+            sl = odoo.search_read(
+                "account.bank.statement.line", [("id", "=", sid)],
+                ["id", "payment_ref", "date", "amount", "move_id", "journal_id", "is_reconciled"],
+                limit=1,
+            )
+            if not sl:
+                results.append({**r, "status": "failed", "error": "Statement line not found."})
+                continue
+            sl = sl[0]
+            label = (sl.get("payment_ref") or "").strip()
+            r.update({"label": label, "date": sl["date"], "amount": sl["amount"],
+                      "journal": sl["journal_id"][1], "entry": sl["move_id"][1]})
+            if not label.lower().startswith("internal transfer"):
+                results.append({**r, "status": "failed",
+                                "error": "Label does not start with 'Internal Transfer' — refused."})
+                continue
+            if sl["is_reconciled"]:
+                results.append({**r, "status": "failed", "error": "Already reconciled — refused."})
+                continue
+
+            journal = odoo.search_read("account.journal", [("id", "=", sl["journal_id"][0])],
+                                       ["suspense_account_id"], limit=1)[0]
+            susp = journal["suspense_account_id"][0]
+            move_id = sl["move_id"][0]
+            susp_lines = odoo.search_read(
+                "account.move.line", [("move_id", "=", move_id), ("account_id", "=", susp)],
+                ["id", "account_id", "balance"], limit=5,
+            )
+            if len(susp_lines) != 1:
+                results.append({**r, "status": "failed",
+                                "error": f"Expected 1 uncleared line, found {len(susp_lines)}."})
+                continue
+            line = susp_lines[0]
+            r["counterpart_line_id"] = line["id"]
+            r["from_account"] = line["account_id"][1]
+            r["to_account"] = "11010120 Finance Transfer"
+
+            if dry_run:
+                results.append({**r, "status": "preview"})
+                continue
+
+            odoo.call_allow_none("account.move", "button_draft", [[move_id]])
+            try:
+                odoo.call_allow_none("account.move", "write", [[move_id], {
+                    "line_ids": [(1, line["id"], {"account_id": FINANCE_TRANSFER_ACCOUNT_ID,
+                                                  "name": "Internal Transfers"})]
+                }])
+            finally:
+                odoo.call_allow_none("account.move", "action_post", [[move_id]])
+
+            after = odoo.search_read("account.bank.statement.line", [("id", "=", sid)],
+                                     ["is_reconciled"], limit=1)
+            moved = odoo.search_read("account.move.line", [("id", "=", line["id"])],
+                                     ["account_id"], limit=1)
+            ok_acc = bool(moved and moved[0]["account_id"][0] == FINANCE_TRANSFER_ACCOUNT_ID)
+            ok_rec = bool(after and after[0]["is_reconciled"])
+            if ok_acc and ok_rec:
+                results.append({**r, "status": "success"})
+            else:
+                results.append({**r, "status": "failed",
+                                "error": f"After update: account_changed={ok_acc}, reconciled={ok_rec}"})
+        except Exception as e:
+            results.append({**r, "status": "failed", "error": str(e)})
+
+    return {
+        "dry_run": dry_run,
+        "total": len(statement_line_ids),
+        "success_count": sum(1 for x in results if x["status"] == "success"),
+        "preview_count": sum(1 for x in results if x["status"] == "preview"),
+        "failed_count": sum(1 for x in results if x["status"] == "failed"),
+        "results": results,
+    }
+
+
+@mcp.tool()
+def delete_bank_statement_lines(statement_line_ids: list, dry_run: bool = True,
+                                confirm_count: int = 0) -> dict:
+    """
+    Delete bank statement lines that were uploaded by mistake (e.g. duplicate
+    lines or 'POS Settlement CC' rows). Only UNRECONCILED lines can be
+    deleted; reconciled ones are refused and must be un-reconciled in Odoo
+    first. Odoo also removes each line's own journal entry (BNK…).
+
+    Two-step safety:
+      dry_run=True (default): lists what would be deleted.
+      dry_run=False: deletes — and confirm_count must equal the number of
+                     deletable lines shown in the dry run.
+    """
+    found = odoo.search_read(
+        "account.bank.statement.line", [("id", "in", statement_line_ids)],
+        ["id", "date", "payment_ref", "amount", "journal_id", "is_reconciled", "move_id"],
+        limit=len(statement_line_ids) or 1,
+    )
+    found_ids = {f["id"] for f in found}
+    deletable = [f for f in found if not f["is_reconciled"]]
+    refused = [{"id": f["id"], "label": f["payment_ref"], "reason": "reconciled"}
+               for f in found if f["is_reconciled"]]
+    refused += [{"id": i, "reason": "not found"} for i in statement_line_ids if i not in found_ids]
+    preview = [{"id": f["id"], "date": f["date"], "label": f["payment_ref"],
+                "amount": f["amount"], "journal": f["journal_id"][1],
+                "entry": f["move_id"][1] if f.get("move_id") else None} for f in deletable]
+
+    if dry_run:
+        return {"dry_run": True, "deletable_count": len(deletable), "deletable": preview,
+                "refused": refused,
+                "next_step": f"Re-run with dry_run=False and confirm_count={len(deletable)}."}
+    if confirm_count != len(deletable):
+        return {"error": f"confirm_count={confirm_count} does not match {len(deletable)} deletable lines. Nothing deleted.",
+                "deletable": preview, "refused": refused}
+    if not deletable:
+        return {"deleted_count": 0, "refused": refused}
+    odoo.call_allow_none("account.bank.statement.line", "unlink", [[f["id"] for f in deletable]])
+    left = odoo.search_read("account.bank.statement.line",
+                            [("id", "in", [f["id"] for f in deletable])], ["id"], limit=len(deletable))
+    return {"deleted_count": len(deletable) - len(left), "deleted": preview,
+            "not_deleted_ids": [l["id"] for l in left], "refused": refused}
 
 
 # ------------------------------------------------------------------

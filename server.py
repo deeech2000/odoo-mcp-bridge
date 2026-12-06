@@ -1755,6 +1755,64 @@ def set_draft_bill_line_analytic(line_ids: list, distribution: dict, keep_existi
     return {"updated": done, "refused": refused, "branches": len(dist)}
 
 
+@mcp.tool()
+def split_draft_bill_line(line_id: int, allocations: list) -> dict:
+    """
+    Split ONE line of a DRAFT bill into several lines — one line per
+    location/branch — keeping the same account, product, description and
+    taxes. The original line is reused for the first allocation and new
+    lines are added for the rest, so the bill total does not change.
+
+    line_id: account.move.line id of the product line to split.
+    allocations: list of {"analytic_id": int, "amount": number,
+                          "label": optional str}. Amounts must add up to
+        the line's current subtotal (to the fils). Each new line gets
+        100% of its own analytic account.
+
+    Safety: only works on bills in state 'draft'.
+    """
+    rows = odoo.search_read(
+        "account.move.line", [("id", "=", line_id)],
+        ["id", "move_id", "parent_state", "account_id", "name", "quantity", "price_unit",
+         "price_subtotal", "product_id", "tax_ids", "display_type"],
+        limit=1,
+    )
+    if not rows:
+        return {"error": f"Line {line_id} not found."}
+    l = rows[0]
+    if l["parent_state"] != "draft":
+        return {"error": f"Bill {l['move_id'][1]} is '{l['parent_state']}', not draft. Nothing changed."}
+    if l.get("display_type") != "product":
+        return {"error": "Only product lines can be split."}
+    if not allocations:
+        return {"error": "No allocations given."}
+    total = round(sum(float(a["amount"]) for a in allocations), 3)
+    if abs(total - round(l["price_subtotal"], 3)) > 0.0005:
+        return {"error": f"Allocations add up to {total}, line subtotal is {l['price_subtotal']}. Nothing changed."}
+    base = {
+        "account_id": l["account_id"][0],
+        "quantity": 1,
+        "tax_ids": [(6, 0, l.get("tax_ids") or [])],
+    }
+    if l.get("product_id"):
+        base["product_id"] = l["product_id"][0]
+    cmds = []
+    for i, a in enumerate(allocations):
+        vals = dict(base, price_unit=float(a["amount"]),
+                    name=a.get("label") or l["name"],
+                    analytic_distribution={str(int(a["analytic_id"])): 100.0})
+        if i == 0:
+            vals.pop("product_id", None)
+            cmds.append((1, l["id"], vals))
+        else:
+            cmds.append((0, 0, vals))
+    odoo.call_allow_none("account.move", "write", [[l["move_id"][0]], {"line_ids": cmds}])
+    after = odoo.search_read(
+        "account.move", [("id", "=", l["move_id"][0])], ["name", "amount_untaxed", "amount_total"], limit=1)
+    return {"bill": l["move_id"][1], "lines_now": len(allocations),
+            "amount_untaxed_after": after[0]["amount_untaxed"] if after else None}
+
+
 if __name__ == "__main__":
     import uvicorn
 

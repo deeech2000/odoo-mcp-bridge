@@ -1670,6 +1670,91 @@ def get_partner_ledger_pdf(
     }
 
 
+@mcp.tool()
+def delete_draft_journal_entries(move_ids: list, dry_run: bool = True, confirm_count: int = 0) -> dict:
+    """
+    Delete DRAFT manual journal entries (move_type 'entry') — e.g. a draft
+    MISC entry made by mistake. Refuses anything that is not state 'draft'
+    or not a plain journal entry (bills, invoices, payments and bank
+    statement entries are never deleted by this tool).
+
+    Two-step safety:
+      dry_run=True (default): lists what would be deleted.
+      dry_run=False: deletes — confirm_count must equal the number of
+                     deletable entries shown in the dry run.
+    """
+    found = odoo.search_read(
+        "account.move", [("id", "in", move_ids)],
+        ["id", "name", "ref", "date", "state", "move_type", "amount_total",
+         "payment_id", "statement_line_id"],
+        limit=len(move_ids) or 1,
+    )
+    ok, refused = [], []
+    for m in found:
+        if m["state"] != "draft":
+            refused.append({"id": m["id"], "name": m["name"], "reason": f"state {m['state']}"})
+        elif m["move_type"] != "entry" or m.get("payment_id") or m.get("statement_line_id"):
+            refused.append({"id": m["id"], "name": m["name"], "reason": "not a plain manual journal entry"})
+        else:
+            ok.append({"id": m["id"], "name": m["name"], "ref": m["ref"], "date": m["date"],
+                       "amount": m["amount_total"]})
+    found_ids = {m["id"] for m in found}
+    refused += [{"id": i, "reason": "not found"} for i in move_ids if i not in found_ids]
+    if dry_run:
+        return {"dry_run": True, "deletable": ok, "refused": refused,
+                "next_step": f"Re-run with dry_run=False and confirm_count={len(ok)}."}
+    if confirm_count != len(ok):
+        return {"error": f"confirm_count={confirm_count} does not match {len(ok)} deletable entries. Nothing deleted.",
+                "deletable": ok, "refused": refused}
+    if ok:
+        odoo.call_allow_none("account.move", "unlink", [[m["id"] for m in ok]])
+    left = odoo.search_read("account.move", [("id", "in", [m["id"] for m in ok])], ["id"], limit=len(ok) or 1)
+    return {"deleted": [m for m in ok if m["id"] not in {l["id"] for l in left}],
+            "not_deleted_ids": [l["id"] for l in left], "refused": refused}
+
+
+@mcp.tool()
+def set_draft_bill_line_analytic(line_ids: list, distribution: dict, keep_existing: bool = False) -> dict:
+    """
+    Set the analytic distribution (branch split by %) directly on one or
+    more lines of a DRAFT bill/invoice — the same as editing the
+    "Analytic" column on the bill line in Odoo. Use it to spread one bill
+    line across branches by sales %, e.g. {"67": 8.10, "69": 7.84, ...}.
+
+    line_ids: account.move.line ids (product lines of a draft bill).
+    distribution: {analytic_account_id (as str): percent}. Percentages
+        should add up to 100 (checked to 0.01).
+    keep_existing: if True, merges into the line's current distribution
+        (e.g. keep a department tag) instead of replacing it.
+
+    Safety: only lines whose bill is in state 'draft' are changed; the
+    amount and account of the line are not touched.
+    """
+    total = round(sum(float(v) for v in distribution.values()), 4)
+    if abs(total - 100) > 0.01:
+        return {"error": f"Distribution adds up to {total}%, not 100%. Nothing changed."}
+    dist = {str(k): float(v) for k, v in distribution.items()}
+    lines = odoo.search_read(
+        "account.move.line", [("id", "in", line_ids)],
+        ["id", "move_id", "parent_state", "name", "price_subtotal", "analytic_distribution"],
+        limit=len(line_ids) or 1,
+    )
+    done, refused = [], []
+    for l in lines:
+        if l["parent_state"] != "draft":
+            refused.append({"line_id": l["id"], "bill": l["move_id"][1], "reason": f"bill state {l['parent_state']}"})
+            continue
+        new = dict(l.get("analytic_distribution") or {}) if keep_existing else {}
+        new.update(dist)
+        try:
+            odoo.call_allow_none("account.move", "write", [[l["move_id"][0]], {
+                "line_ids": [(1, l["id"], {"analytic_distribution": new})]}])
+            done.append({"line_id": l["id"], "bill": l["move_id"][1], "amount": l["price_subtotal"]})
+        except Exception as e:
+            refused.append({"line_id": l["id"], "bill": l["move_id"][1], "reason": str(e)})
+    return {"updated": done, "refused": refused, "branches": len(dist)}
+
+
 if __name__ == "__main__":
     import uvicorn
 
